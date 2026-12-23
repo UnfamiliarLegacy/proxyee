@@ -16,18 +16,25 @@ import com.github.monkeywie.proxyee.util.ProtoUtil;
 import com.github.monkeywie.proxyee.util.ProtoUtil.RequestProto;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.DecoderResult;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
+import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
@@ -38,8 +45,8 @@ import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.TooLongHttpContentException;
 import io.netty.handler.codec.http.TooLongHttpHeaderException;
 import io.netty.handler.codec.http.TooLongHttpLineException;
+import io.netty.handler.codec.http.websocketx.WebSocketClientHandshaker;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakerFactory;
-import io.netty.handler.codec.http.websocketx.WebSocketDecoderConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshaker;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshakerFactory;
@@ -49,14 +56,19 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.resolver.NoopAddressResolverGroup;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.internal.logging.InternalLogger;
+import io.netty.util.internal.logging.InternalLoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
+import java.nio.channels.ClosedChannelException;
 import java.util.LinkedList;
 import java.util.List;
 
 public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
+
+    private static final InternalLogger log = InternalLoggerFactory.getInstance(HttpProxyServerHandler.class);
 
     private ChannelFuture cf;
     private RequestProto requestProto;
@@ -64,7 +76,7 @@ public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
     private final HttpProxyServerConfig serverConfig;
     private final ProxyConfig proxyConfig;
     private final HttpProxyInterceptInitializer interceptInitializer;
-    private HttpProxyInterceptPipeline interceptPipeline;
+    private volatile HttpProxyInterceptPipeline interceptPipeline;
     private final HttpProxyExceptionHandle exceptionHandle;
     private List requestList;
     private boolean isConnect;
@@ -338,60 +350,85 @@ public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
                 request.uri());
     }
 
-    private WebSocketServerHandshaker handleWebsocketHandshake(final String wsUrl,
-                                                               final Channel channel,
-                                                               final HttpRequest request) {
-        final WebSocketDecoderConfig decoderConfig = this.serverConfig.getWsDecoderConfig();
-        final WebSocketServerHandshakerFactory wsFactory = new WebSocketServerHandshakerFactory(wsUrl, null, decoderConfig);
-        final WebSocketServerHandshaker handshaker = wsFactory.newHandshaker(request);
-        if (handshaker == null) {
-            WebSocketServerHandshakerFactory.sendUnsupportedVersionResponse(channel);
-        } else {
-            handshaker.handshake(channel, request);
-        }
-
-        return handshaker;
+    private static boolean isWebsocketUpgrade(HttpRequest request) {
+        final HttpHeaders headers = request.headers();
+        return headers.containsValue(HttpHeaderNames.CONNECTION, HttpHeaderValues.UPGRADE, true)
+                && headers.contains(HttpHeaderNames.UPGRADE, HttpHeaderValues.WEBSOCKET, true);
     }
 
     private WebsocketProxyHandler handleWebsocketProxyHandshake(final Channel channel,
                                                                 final RequestProto requestProto,
                                                                 final HttpRequest httpRequest) {
-        WebsocketProxyHandler wsHandler = null;
-
-        final boolean isWebsocket =
-                httpRequest.headers().get(HttpHeaderNames.CONNECTION, "").toLowerCase().contains("upgrade") &&
-                "websocket".equalsIgnoreCase(httpRequest.headers().get(HttpHeaderNames.UPGRADE));
-
-        if (isWebsocket) {
-            // Handle browser <-> proxyee
-            final String wsUrl = getWebsocketUrl(requestProto, httpRequest);
-            final WebSocketServerHandshaker handshaker = handleWebsocketHandshake(wsUrl, channel, httpRequest);
-
-            // Copy headers.
-            final HttpHeaders headers = httpRequest.headers().copy();
-
-            // Remove websocket headers.
-            headers.remove("Sec-WebSocket-Key");
-            headers.remove("Sec-WebSocket-Version");
-            headers.remove("Sec-WebSocket-Extensions");
-
-            // Handle proxyee <-> server
-            wsHandler = new WebsocketProxyHandler(WebSocketClientHandshakerFactory.newHandshaker(
-                    URI.create(wsUrl),
-                    handshaker.version(),
-                    handshaker.selectedSubprotocol(),
-                    this.serverConfig.getWsDecoderConfig().allowExtensions(),
-                    headers,
-                    this.serverConfig.getWsDecoderConfig().maxFramePayloadLength()));
-
-            // Update request proto.
-            requestProto.setWebsocketUrl(handshaker.uri());
-
-            // Also update request proto of the handler itself.
-            getRequestProto().setWebsocketUrl(handshaker.uri());
+        final String wsUrl = getWebsocketUrl(requestProto, httpRequest);
+        final WebSocketServerHandshakerFactory browserFactory = new WebSocketServerHandshakerFactory(
+                wsUrl, null, serverConfig.getWsDecoderConfig());
+        final WebSocketServerHandshaker browserHandshaker = browserFactory.newHandshaker(httpRequest);
+        if (browserHandshaker == null) {
+            WebSocketServerHandshakerFactory.sendUnsupportedVersionResponse(channel)
+                    .addListener(ChannelFutureListener.CLOSE);
+            return null;
         }
 
-        return wsHandler;
+        // Netty must know the offered protocols to validate the server's selection.
+        final HttpHeaders upstreamHeaders = httpRequest.headers().copy();
+        final List<String> offers = upstreamHeaders.getAll(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL);
+        final String offeredProtocols = offers.isEmpty() ? null : String.join(", ", offers);
+
+        // Netty generates these headers for the upstream request.
+        upstreamHeaders.remove(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL);
+        upstreamHeaders.remove(HttpHeaderNames.SEC_WEBSOCKET_KEY);
+        upstreamHeaders.remove(HttpHeaderNames.SEC_WEBSOCKET_VERSION);
+        upstreamHeaders.remove(HttpHeaderNames.SEC_WEBSOCKET_EXTENSIONS);
+
+        requestProto.setWebsocketUrl(wsUrl);
+        getRequestProto().setWebsocketUrl(wsUrl);
+
+        // The original request and its LastHttpContent are gone by the time the server replies.
+        final FullHttpRequest browserRequest = new DefaultFullHttpRequest(
+                httpRequest.protocolVersion(),
+                httpRequest.method(),
+                httpRequest.uri(),
+                Unpooled.EMPTY_BUFFER,
+                httpRequest.headers().copy(),
+                EmptyHttpHeaders.INSTANCE);
+
+        final WebSocketClientHandshaker upstreamHandshaker = WebSocketClientHandshakerFactory.newHandshaker(
+                URI.create(wsUrl),
+                browserHandshaker.version(),
+                offeredProtocols,
+                serverConfig.getWsDecoderConfig().allowExtensions(),
+                upstreamHeaders,
+                serverConfig.getWsDecoderConfig().maxFramePayloadLength());
+
+        return new WebsocketProxyHandler(upstreamHandshaker, selectedProtocol ->
+                finishBrowserUpgrade(channel, browserHandshaker, browserRequest, selectedProtocol));
+    }
+
+    private static ChannelFuture finishBrowserUpgrade(Channel channel,
+                                                      WebSocketServerHandshaker browserHandshaker,
+                                                      FullHttpRequest browserRequest,
+                                                      String selectedProtocol) {
+        final ChannelPromise upgradePromise = channel.newPromise();
+        channel.eventLoop().execute(() -> {
+            try {
+                if (!channel.isActive()) {
+                    upgradePromise.tryFailure(new ClosedChannelException());
+                    return;
+                }
+
+                final HttpHeaders responseHeaders = new DefaultHttpHeaders();
+                if (selectedProtocol != null && !selectedProtocol.isEmpty()) {
+                    responseHeaders.set(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL, selectedProtocol);
+                }
+
+                browserHandshaker.handshake(channel, browserRequest, responseHeaders, upgradePromise);
+            } catch (Exception e) {
+                upgradePromise.tryFailure(e);
+            } finally {
+                browserRequest.release();
+            }
+        });
+        return upgradePromise;
     }
 
     private void handleProxyData(Channel channel, Object msg, boolean isHttp) throws Exception {
@@ -419,8 +456,21 @@ public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
             ProxyHandler proxyHandler = ProxyHandleFactory.build(getInterceptPipeline().getProxyConfig() == null ?
                     proxyConfig : getInterceptPipeline().getProxyConfig());
 
-            // Handle websocket
-            final WebsocketProxyHandler wsHandler = handleWebsocketProxyHandshake(channel, pipeRp, (HttpRequest) msg);
+            final HttpRequest request = msg instanceof HttpRequest ? (HttpRequest) msg : null;
+            final WebsocketProxyHandler wsHandler;
+            if (request != null && isWebsocketUpgrade(request)) {
+                wsHandler = handleWebsocketProxyHandshake(channel, pipeRp, request);
+                if (wsHandler == null) {
+                    return;
+                }
+
+                log.debug("Starting WebSocket connection to {}:{} (subprotocol offered: {})",
+                        pipeRp.getHost(),
+                        pipeRp.getPort(),
+                        request.headers().contains(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL));
+            } else {
+                wsHandler = null;
+            }
 
             /*
              * 添加SSL client hello的Server Name Indication extension(SNI扩展) 有些服务器对于client
@@ -444,47 +494,23 @@ public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
             setRequestList(new LinkedList());
             setChannelFuture(bootstrap.connect(pipeRp.getHost(), pipeRp.getPort()));
             getChannelFuture().addListener((ChannelFutureListener) future -> {
-                if (future.isSuccess()) {
-                    if (wsHandler != null) {
-                        wsHandler.handshakeFuture().addListener(handshakeFuture -> {
-                            if (handshakeFuture.isSuccess()) {
-                                synchronized (getRequestList()) {
-                                    getRequestList().forEach(obj -> {
-                                        if (obj instanceof WebSocketFrame) {
-                                            future.channel().writeAndFlush(obj);
-                                        } else {
-                                        }
-                                    });
-                                    getRequestList().clear();
-                                    setIsConnect(true);
-                                }
-                                getInterceptPipeline().websocketHandshakeCompleted();
-                            } else {
-                                synchronized (getRequestList()) {
-                                    getRequestList().forEach(ReferenceCountUtil::release);
-                                    getRequestList().clear();
-                                }
-                                getExceptionHandle().beforeCatch(channel, handshakeFuture.cause());
-                                future.channel().close();
-                                channel.close();
-                            }
-                        });
-                        return;
-                    }
-                    future.channel().writeAndFlush(msg);
-                    synchronized (getRequestList()) {
-                        getRequestList().forEach(obj -> future.channel().writeAndFlush(obj));
-                        getRequestList().clear();
-                        setIsConnect(true);
-                    }
-                } else {
-                    synchronized (getRequestList()) {
-                        getRequestList().forEach(obj -> ReferenceCountUtil.release(obj));
-                        getRequestList().clear();
-                    }
-                    getExceptionHandle().beforeCatch(channel, future.cause());
-                    future.channel().close();
-                    channel.close();
+                final Channel upstream = future.channel();
+                if (!future.isSuccess() || !channel.isActive()) {
+                    closePendingConnection(channel, upstream, pipeRp, future.cause());
+                    return;
+                }
+
+                if (wsHandler != null) {
+                    wsHandler.handshakeFuture().addListener((ChannelFutureListener) handshake ->
+                            completeWebsocketConnection(channel, upstream, pipeRp, handshake));
+                    return;
+                }
+
+                upstream.writeAndFlush(msg);
+                synchronized (getRequestList()) {
+                    getRequestList().forEach(upstream::writeAndFlush);
+                    getRequestList().clear();
+                    setIsConnect(true);
                 }
             });
         } else {
@@ -495,6 +521,56 @@ public class HttpProxyServerHandler extends ChannelInboundHandlerAdapter {
                     getRequestList().add(msg);
                 }
             }
+        }
+    }
+
+    private void completeWebsocketConnection(Channel client,
+                                             Channel upstream,
+                                             RequestProto target,
+                                             ChannelFuture handshake) throws Exception {
+        if (!handshake.isSuccess() || !client.isActive()) {
+            closePendingConnection(client, upstream, target, handshake.cause());
+            return;
+        }
+
+        // After the upgrade, only queued WebSocket frames belong on the upstream channel.
+        synchronized (getRequestList()) {
+            for (Object pending : getRequestList()) {
+                if (pending instanceof WebSocketFrame) {
+                    upstream.writeAndFlush(pending);
+                } else {
+                    ReferenceCountUtil.release(pending);
+                }
+            }
+
+            getRequestList().clear();
+            setIsConnect(true);
+        }
+
+        getInterceptPipeline().websocketHandshakeCompleted();
+    }
+
+    private void closePendingConnection(Channel client,
+                                        Channel upstream,
+                                        RequestProto target,
+                                        Throwable cause) throws Exception {
+        synchronized (getRequestList()) {
+            getRequestList().forEach(ReferenceCountUtil::release);
+            getRequestList().clear();
+        }
+
+        try {
+            String protocol = target.getWebsocketUrl() == null ? "HTTP" : "WebSocket";
+            if (!client.isActive() && (cause == null || cause instanceof ClosedChannelException)) {
+                log.debug("Client disconnected during {} setup for {}:{}",
+                        protocol, target.getHost(), target.getPort());
+            } else if (cause != null) {
+                log.debug("{} setup failed for {}:{}", protocol, target.getHost(), target.getPort());
+                getExceptionHandle().beforeCatch(client, cause);
+            }
+        } finally {
+            upstream.close();
+            client.close();
         }
     }
 

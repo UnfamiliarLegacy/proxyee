@@ -17,13 +17,18 @@ import io.netty.handler.ssl.SslHandler;
 public class HttpProxyInitializer extends ChannelInitializer {
 
     private final Channel clientChannel;
+    private final HttpProxyServerHandler serverHandler;
     private final RequestProto requestProto;
     private final ProxyHandler proxyHandler;
     private final WebsocketProxyHandler wsHandler;
 
-    public HttpProxyInitializer(Channel clientChannel, RequestProto requestProto,
-                                ProxyHandler proxyHandler, WebsocketProxyHandler wsHandler) {
+    public HttpProxyInitializer(Channel clientChannel,
+                                RequestProto requestProto,
+                                ProxyHandler proxyHandler,
+                                WebsocketProxyHandler wsHandler) {
+        // Capture the handler on the browser event loop, before registering the upstream.
         this.clientChannel = clientChannel;
+        this.serverHandler = clientChannel.pipeline().get(HttpProxyServerHandler.class);
         this.requestProto = requestProto;
         this.proxyHandler = proxyHandler;
         this.wsHandler = wsHandler;
@@ -31,10 +36,16 @@ public class HttpProxyInitializer extends ChannelInitializer {
 
     @Override
     protected void initChannel(Channel ch) throws Exception {
+        if (serverHandler == null || !clientChannel.isActive()) {
+            ch.close();
+            return;
+        }
+
         if (proxyHandler != null) {
             ch.pipeline().addLast(proxyHandler);
         }
-        HttpProxyServerConfig serverConfig = ((HttpProxyServerHandler) clientChannel.pipeline().get("serverHandle")).getServerConfig();
+
+        HttpProxyServerConfig serverConfig = serverHandler.getServerConfig();
         if (requestProto.getSsl()) {
             final SslContext clientSslContext = wsHandler == null
                     ? serverConfig.getClientSslCtx()
@@ -52,13 +63,21 @@ public class HttpProxyInitializer extends ChannelInitializer {
         } else {
             HttpProxyClientProtocolHandler.addHttp1Codec(ch.pipeline(), serverConfig);
         }
+
         if (this.wsHandler != null) {
             ch.pipeline().addLast("decompress", new HttpContentDecompressor());
             ch.pipeline().addLast("aggregator", new HttpObjectAggregator(1024 * 1024 * 8));
             ch.pipeline().addLast("wsCompression", WebsocketCompressionHandler.INSTANCE);
-            ch.pipeline().addLast("wsAggregator", new WebSocketFrameAggregator(serverConfig.getWsDecoderConfig().maxFramePayloadLength()));
+            ch.pipeline().addLast("wsAggregator",
+                    new WebSocketFrameAggregator(serverConfig.getWsDecoderConfig().maxFramePayloadLength()));
             ch.pipeline().addLast("wsHandler", this.wsHandler);
         }
-        ch.pipeline().addLast("proxyClientHandle", new HttpProxyClientHandler(clientChannel));
+
+        ch.pipeline().addLast("proxyClientHandle", new HttpProxyClientHandler(clientChannel, serverHandler));
+
+        // The browser may have disconnected while this pipeline was being initialized.
+        if (!clientChannel.isActive()) {
+            ch.close();
+        }
     }
 }

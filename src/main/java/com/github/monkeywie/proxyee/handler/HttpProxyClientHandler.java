@@ -1,6 +1,5 @@
 package com.github.monkeywie.proxyee.handler;
 
-import com.github.monkeywie.proxyee.exception.HttpProxyExceptionHandle;
 import com.github.monkeywie.proxyee.intercept.HttpProxyInterceptPipeline;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -15,36 +14,43 @@ import io.netty.util.ReferenceCountUtil;
 public class HttpProxyClientHandler extends ChannelInboundHandlerAdapter {
 
     private final Channel clientChannel;
-    private final HttpProxyExceptionHandle exceptionHandle;
+    private final HttpProxyServerHandler serverHandler;
 
     public HttpProxyClientHandler(Channel clientChannel) {
+        this(clientChannel, clientChannel.pipeline().get(HttpProxyServerHandler.class));
+    }
+
+    HttpProxyClientHandler(Channel clientChannel, HttpProxyServerHandler serverHandler) {
         this.clientChannel = clientChannel;
-        HttpProxyServerHandler serverHandler = (HttpProxyServerHandler) clientChannel.pipeline().get("serverHandle");
-        this.exceptionHandle = serverHandler.getExceptionHandle();
+        this.serverHandler = serverHandler;
     }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
         //客户端channel已关闭则不转发了
-        if (!clientChannel.isOpen()) {
+        if (!clientChannel.isActive() || serverHandler == null) {
             ReferenceCountUtil.release(msg);
+            ctx.close();
             return;
         }
+
         if (msg instanceof HttpMessage) {
             for (HttpConversionUtil.ExtensionHeaderNames name : HttpConversionUtil.ExtensionHeaderNames.values()) {
                 ((HttpMessage) msg).headers().remove(name.text());
             }
         }
-        HttpProxyInterceptPipeline interceptPipeline = ((HttpProxyServerHandler) clientChannel.pipeline()
-                .get("serverHandle")).getInterceptPipeline();
+
+        // The same connection can carry multiple HTTP requests, each with its own interceptors.
+        HttpProxyInterceptPipeline interceptPipeline = serverHandler.getInterceptPipeline();
         if (msg instanceof HttpResponse) {
             DecoderResult decoderResult = ((HttpResponse) msg).decoderResult();
             Throwable cause = decoderResult.cause();
-            if(cause != null){
+            if (cause != null) {
                 ReferenceCountUtil.release(msg);
                 this.exceptionCaught(ctx, cause);
                 return;
             }
+
             interceptPipeline.afterResponse(clientChannel, ctx.channel(), (HttpResponse) msg);
         } else if (msg instanceof HttpContent) {
             interceptPipeline.afterResponse(clientChannel, ctx.channel(), (HttpContent) msg);
@@ -73,6 +79,9 @@ public class HttpProxyClientHandler extends ChannelInboundHandlerAdapter {
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         ctx.channel().close();
         clientChannel.close();
-        exceptionHandle.afterCatch(clientChannel, ctx.channel(), cause);
+
+        if (serverHandler != null) {
+            serverHandler.getExceptionHandle().afterCatch(clientChannel, ctx.channel(), cause);
+        }
     }
 }
